@@ -136,6 +136,9 @@ impl AggregateBodyInternalConsistencyValidator {
         // Every spent output had its script size checked when it was created, so this only rejects inputs that can
         // never be valid. It runs before any input script is executed, to bound the cost of executing them.
         check_input_script_sizes(body.inputs(), constants.max_script_byte_size())?;
+        if network == Network::LocalNet {
+            crate::transaction_components::multisig_spend::validate_local_witness(body)?;
+        }
 
         // Check that inputs are allowed to be spent
         check_maturity(height, body.inputs())?;

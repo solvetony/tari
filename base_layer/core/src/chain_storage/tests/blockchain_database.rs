@@ -41,13 +41,89 @@ use crate::{
     test_helpers::{
         BlockSpec,
         blockchain::{TempDatabase, create_new_blockchain},
-        create_block,
-        default_coinbase_entities,
+        create_block, default_coinbase_entities,
     },
 };
 
 fn setup() -> BlockchainDatabase<TempDatabase> {
     create_new_blockchain()
+}
+
+#[path = "../../../../transaction_components/tests/multisig_spend_local.rs"]
+mod multisig_fixture;
+
+#[test]
+fn local_multisig_full_block_controls() {
+    use crate::validation::{BlockBodyValidator, block_body::BlockBodyFullValidator};
+    use tari_transaction_components::test_helpers::{TestParams, create_transaction_with};
+
+    let db = setup();
+    multisig_fixture::signed_payment_fixture(
+        |km, vault| {
+            let (_, mut outputs) = add_many_chained_blocks(12, &db, km);
+            let (funding, mut custom) = create_transaction_with(
+                0,
+                5.into(),
+                vec![outputs.remove(0)],
+                vec![(vault, TestParams::new(km).sender_offset_key_id)],
+                km,
+            );
+            let prev = db
+                .fetch_block(db.fetch_last_header().unwrap().height, true)
+                .unwrap()
+                .into_block();
+            let (key, address) = default_coinbase_entities(km);
+            let (block, _) = create_next_block(&db, &prev, vec![Arc::new(funding)], km, &key, &address);
+            let validator = BlockBodyFullValidator::new(db.rules().clone(), false);
+            validator
+                .validate_body(&*db.db_read_access().unwrap(), (*block).clone())
+                .unwrap();
+            db.add_block(block).unwrap().result.assert_added();
+            custom.remove(0)
+        },
+        |km, a, b, redirected| {
+            let prev = db
+                .fetch_block(db.fetch_last_header().unwrap().height, true)
+                .unwrap()
+                .into_block();
+            let (key, address) = default_coinbase_entities(km);
+            let candidate = |tx| create_next_block(&db, &prev, vec![Arc::new(tx)], km, &key, &address).0;
+            let validator = BlockBodyFullValidator::new(db.rules().clone(), false);
+            let a = candidate(a);
+            let b = candidate(b);
+            let redirected = candidate(redirected);
+            {
+                let backend = db.db_read_access().unwrap();
+                for block in [&a, &b] {
+                    validator.validate_body(&*backend, (**block).clone()).unwrap();
+                }
+                let error = validator.validate_body(&*backend, (*redirected).clone()).unwrap_err();
+                assert!(
+                    format!("{error:?}").contains("invalid local multisig spend witness"),
+                    "{error:?}"
+                );
+            }
+            db.add_block(a).unwrap().result.assert_added();
+            let replica = setup();
+            for height in 1..=db.fetch_last_header().unwrap().height {
+                let block = db.fetch_block(height, true).unwrap().into_block();
+                let (header, inputs, outputs, kernels) = block.dissolve();
+                let block = Block::new(header, tari_transaction_components::aggregated_body::AggregateBody::new_sorted_unchecked(
+                    inputs.iter().map(tari_transaction_components::transaction_components::TransactionInput::to_compact).collect(),
+                    outputs,
+                    kernels,
+                ));
+                let validated = validator
+                    .validate_body(&*replica.db_read_access().unwrap(), block)
+                    .unwrap();
+                replica.add_block(Arc::new(validated)).unwrap().result.assert_added();
+            }
+            assert_eq!(
+                replica.fetch_last_header().unwrap().hash(),
+                db.fetch_last_header().unwrap().hash()
+            );
+        },
+    );
 }
 
 fn create_next_block(
